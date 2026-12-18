@@ -1,8 +1,11 @@
 package io.github.noodles_studio.revisiongraph.platform
 
+import com.intellij.dvcs.repo.VcsRepositoryManager
+import com.intellij.dvcs.repo.VcsRepositoryMappingListener
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vcs.ProjectLevelVcsManager
+import com.intellij.openapi.vcs.VcsMappingListener
 import git4idea.repo.GitRepository
 import git4idea.repo.GitRepositoryChangeListener
 import git4idea.repo.GitRepositoryManager
@@ -21,12 +24,16 @@ internal class RevisionRepositoryService(private val project: Project) {
             .toList()
     }
 
-    fun subscribe(parent: Disposable, repositoryChanged: (Path) -> Unit) {
-        project.messageBus.connect(parent).subscribe(
+    fun subscribe(parent: Disposable, mappingsChanged: () -> Unit, repositoryChanged: (Path) -> Unit, initialized: () -> Unit) {
+        val connection = project.messageBus.connect(parent)
+        connection.subscribe(ProjectLevelVcsManager.VCS_CONFIGURATION_CHANGED, VcsMappingListener { mappingsChanged() })
+        connection.subscribe(VcsRepositoryManager.VCS_REPOSITORY_MAPPING_UPDATED, VcsRepositoryMappingListener { mappingsChanged() })
+        connection.subscribe(
             GitRepository.GIT_REPO_CHANGE,
             GitRepositoryChangeListener { repository ->
                 repositoryChanged(repository.root.toNioPath())
             },
         )
+        ProjectLevelVcsManager.getInstance(project).runAfterInitialization { initialized() }
     }
 }

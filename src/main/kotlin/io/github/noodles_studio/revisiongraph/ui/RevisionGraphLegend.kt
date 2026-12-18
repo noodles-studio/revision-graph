@@ -41,6 +41,7 @@ internal enum class GraphLegendSwatch {
     BASE_PATH,
     TARGET_PATH,
     PARENT_PATH,
+    EQUIVALENT,
 }
 
 internal val referenceLegendItems = listOf(
@@ -68,6 +69,7 @@ internal val pathLegendItems = listOf(
     GraphLegendItem("legend.path.base", GraphLegendSwatch.BASE_PATH),
     GraphLegendItem("legend.path.target", GraphLegendSwatch.TARGET_PATH),
     GraphLegendItem("legend.path.parent", GraphLegendSwatch.PARENT_PATH),
+    GraphLegendItem("legend.path.equivalent", GraphLegendSwatch.EQUIVALENT),
 )
 
 internal class RevisionGraphLegend : JPanel() {
@@ -155,6 +157,11 @@ private class LegendSwatchComponent(private val swatch: GraphLegendSwatch) : JCo
             GraphLegendSwatch.BASE_PATH -> drawPath(graphics, GraphPathStyle.BASE)
             GraphLegendSwatch.TARGET_PATH -> drawPath(graphics, GraphPathStyle.TARGET)
             GraphLegendSwatch.PARENT_PATH -> drawPath(graphics, GraphPathStyle.PARENT)
+            GraphLegendSwatch.EQUIVALENT -> {
+                graphics.color = RevisionGraphColors.equivalent
+                graphics.stroke = RevisionGraphColors.equivalentStroke
+                graphics.drawLine(JBUI.scale(2), height / 2, JBUI.scale(30), height / 2)
+            }
             else -> drawReference(graphics)
         }
         graphics.dispose()

@@ -85,12 +85,12 @@ internal class RevisionGraphContextActions(
         if (root == null || !logs.showShared(root, revision)) showRepositoryUnavailable()
     }
 
-    private fun showLog(revision: CompareRevision) {
+    fun showLog(revision: CompareRevision) {
         val root = currentRoot()
         if (root == null || !logs.show(root, revision)) showRepositoryUnavailable()
     }
 
-    private fun showLogRange(base: CompareRevision, target: CompareRevision) {
+    fun showLogRange(base: CompareRevision, target: CompareRevision) {
         val root = currentRoot()
         if (root == null || !logs.showRange(root, base, target)) showRepositoryUnavailable()
     }
@@ -105,7 +105,7 @@ internal class RevisionGraphContextActions(
         if (root == null || !comparisons.compareWithHead(root, revision)) showRepositoryUnavailable()
     }
 
-    private fun compareRevisions(base: CompareRevision, target: CompareRevision) {
+    fun compareRevisions(base: CompareRevision, target: CompareRevision) {
         val root = currentRoot()
         if (root == null || !comparisons.compareRevisions(root, base, target)) showRepositoryUnavailable()
     }

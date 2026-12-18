@@ -5,6 +5,7 @@ import com.intellij.openapi.Disposable
 import com.intellij.openapi.actionSystem.ActionManager
 import com.intellij.openapi.actionSystem.ActionPlaces
 import com.intellij.openapi.actionSystem.ActionToolbar
+import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.actionSystem.CustomShortcutSet
@@ -30,18 +31,18 @@ import io.github.noodles_studio.revisiongraph.application.RevisionGraphDocument
 import io.github.noodles_studio.revisiongraph.application.RevisionGraphLoader
 import io.github.noodles_studio.revisiongraph.git.GitClient
 import io.github.noodles_studio.revisiongraph.git.GitClientText
+import io.github.noodles_studio.revisiongraph.git.RevisionAnalysis
 import io.github.noodles_studio.revisiongraph.git.RevisionGraphFilter
 import io.github.noodles_studio.revisiongraph.layout.GraphLayout
 import io.github.noodles_studio.revisiongraph.model.GraphSnapshot
 import io.github.noodles_studio.revisiongraph.model.HeadState
 import io.github.noodles_studio.revisiongraph.model.LoadResult
 import io.github.noodles_studio.revisiongraph.model.RefKind
-import io.github.noodles_studio.revisiongraph.platform.IdeaGitCommandRunner
+import io.github.noodles_studio.revisiongraph.platform.ideaGitCommandRunner
 import io.github.noodles_studio.revisiongraph.platform.RevisionFetchAction
 import io.github.noodles_studio.revisiongraph.platform.RevisionRepositoryService
 import java.awt.BorderLayout
 import java.awt.CardLayout
-import java.awt.Color
 import java.awt.Component
 import java.awt.Dimension
 import java.awt.Font
@@ -49,6 +50,7 @@ import java.awt.FlowLayout
 import java.awt.GridBagLayout
 import java.awt.event.FocusAdapter
 import java.awt.event.FocusEvent
+import java.awt.event.HierarchyEvent
 import java.awt.event.KeyAdapter
 import java.awt.event.KeyEvent
 import java.nio.file.Path
@@ -61,12 +63,12 @@ import javax.swing.DefaultListCellRenderer
 import javax.swing.JButton
 import javax.swing.JComponent
 import javax.swing.JLayer
-import javax.swing.JLayeredPane
 import javax.swing.JList
 import javax.swing.JPanel
 import javax.swing.JTextField
 import javax.swing.KeyStroke
 import javax.swing.SwingConstants
+import javax.swing.SwingUtilities
 import javax.swing.border.EmptyBorder
 import javax.swing.event.DocumentEvent
 import javax.swing.event.DocumentListener
@@ -102,9 +104,10 @@ internal class RevisionGraphView(private val project: Project) : Disposable {
     private val status = JBLabel(message("status.loading"), SwingConstants.CENTER)
     private val retry = JButton(message("status.retry"))
     private val typography = GraphTypography.fromIdeaDefaults()
+    private val runner = ideaGitCommandRunner(project)
     private val loader = RevisionGraphLoader(
         GitClient(
-            IdeaGitCommandRunner(project),
+            runner,
             GitClientText(
                 repositoryEmpty = message("git.repository.empty"),
                 filterEmpty = message("git.filter.empty"),
@@ -118,6 +121,7 @@ internal class RevisionGraphView(private val project: Project) : Disposable {
     )
     private val canvas = RevisionGraphCanvas(typography)
     private val viewportController = RevisionGraphViewportController(canvas)
+    private val comparison = RevisionComparisonBar(project, RevisionAnalysis(runner), viewportController, contextActions)
     private val graphContextComponent = UiDataProvider.wrapComponent(viewportController.scrollPane, UiDataProvider { sink ->
         sink.set(CommonDataKeys.PROJECT, project)
     })
@@ -150,48 +154,14 @@ internal class RevisionGraphView(private val project: Project) : Disposable {
         })
     }
     private val cards = JPanel(CardLayout())
-    private val watermark = object : JPanel() {
-        init {
-            layout = BoxLayout(this, BoxLayout.Y_AXIS)
-            isOpaque = false
-            add(JBLabel(message("watermark.powered.by")).apply {
-                alignmentX = Component.RIGHT_ALIGNMENT
-                foreground = JBColor(Color(0x8C949E), Color(0x6F737A))
-                font = font.deriveFont(Font.PLAIN, (font.size2D - 1f).coerceAtLeast(10f))
-            })
-            add(Box.createVerticalStrut(JBUI.scale(1)))
-            add(JBLabel(message("watermark.built.with.codex")).apply {
-                alignmentX = Component.RIGHT_ALIGNMENT
-                foreground = JBColor(Color(0xA5ABB3), Color(0x5E6268))
-                font = font.deriveFont(Font.PLAIN, (font.size2D - 2f).coerceAtLeast(9f))
-            })
-        }
-
-        override fun contains(x: Int, y: Int): Boolean = false
-    }
-    private val graphArea = object : JLayeredPane() {
-        init {
-            add(cards, DEFAULT_LAYER)
-            add(watermark, PALETTE_LAYER)
-        }
-
-        override fun doLayout() {
-            cards.setBounds(0, 0, width, height)
-            val watermarkSize = watermark.preferredSize
-            watermark.setBounds(
-                (width - watermarkSize.width - JBUI.scale(12)).coerceAtLeast(0),
-                (height - watermarkSize.height - JBUI.scale(10)).coerceAtLeast(0),
-                watermarkSize.width,
-                watermarkSize.height,
-            )
-        }
-    }
+    private val graphArea = RevisionGraphArea(cards)
     private val legendOverlay = RevisionGraphLegendOverlay()
     private val graphLayer = JLayer<JComponent>(graphArea).apply {
         glassPane = legendOverlay
         legendOverlay.isVisible = true
     }
     private val alarm = Alarm(Alarm.ThreadToUse.SWING_THREAD, this)
+    private val repositoryRefresh = RepositoryRefresh()
     private var currentRoot: Path? = null
     private var publishedRoot: Path? = null
     private var publishedHead: HeadState? = null
@@ -302,6 +272,7 @@ internal class RevisionGraphView(private val project: Project) : Disposable {
         component = JPanel(BorderLayout()).apply {
             add(toolbar, BorderLayout.NORTH)
             add(graphLayer, BorderLayout.CENTER)
+            add(comparison, BorderLayout.SOUTH)
         }
         rootBox.renderer = object : DefaultListCellRenderer() {
             override fun getListCellRendererComponent(
@@ -352,29 +323,40 @@ internal class RevisionGraphView(private val project: Project) : Disposable {
                 }
             }
         })
-        retry.addActionListener { refreshGraph() }
+        retry.addActionListener { refreshGraph(force = true) }
         adjustFilterButton.addActionListener { showFilterDialog() }
         resetFilterButton.addActionListener { applyFilters(RevisionGraphFilter.NONE, ALL_REFERENCE_KINDS) }
         canvas.onContextMenu = { selection, point -> contextActions.showMenu(selection, point, canvas) }
         canvas.onRevisionSelected = contextActions::showSharedLog
+        canvas.onComparisonChanged = { comparison.updateSelection(currentRoot, it) }
         viewportController.onZoomChanged = ::updateZoomBox
         canvas.setVisibleRefKinds(visibleRefKinds)
         updateZoomBox(viewportController.zoomPercent())
         fetchAction?.registerCustomShortcutSet(CustomShortcutSet(KeyStroke.getKeyStroke(KeyEvent.VK_F5, 0)), component)
-        repositories.subscribe(this) { changedRoot ->
-            if (changedRoot == currentRoot) {
-                alarm.cancelAllRequests()
-                alarm.addRequest({ if (component.isShowing) load(true) }, 500)
-            }
+        showStatus(message("status.loading"), false)
+        repositories.subscribe(
+            this,
+            mappingsChanged = { scheduleRefresh() },
+            repositoryChanged = { scheduleRefresh(changedRoot = it) },
+            initialized = { scheduleRefresh(initialized = true) },
+        )
+        component.addHierarchyListener { event ->
+            if (event.changeFlags and HierarchyEvent.SHOWING_CHANGED.toLong() != 0L && component.isShowing) scheduleRefresh()
         }
-        refreshRoots()
-        if (roots.isEmpty()) {
-            showStatus(message("status.waiting.repositories"), true)
-            alarm.addRequest({
-                refreshRoots()
-                if (currentRoot != null) load(false) else showStatus(message("status.no.repositories"), true)
-            }, 800)
-        } else load(false)
+    }
+
+    // VCS callbacks can run off the EDT and before the tool window is attached.
+    private fun scheduleRefresh(changedRoot: Path? = null, initialized: Boolean = false) {
+        SwingUtilities.invokeLater {
+            if (project.isDisposed || alarm.isDisposed) return@invokeLater
+            if (initialized) repositoryRefresh.initialized = true
+            if (changedRoot != null) {
+                if (changedRoot != currentRoot) cache.remove(changedRoot)
+                repositoryRefresh.changed(changedRoot)
+            }
+            if (!component.isShowing || !alarm.isEmpty) return@invokeLater
+            alarm.addRequest({ if (component.isShowing && !project.isDisposed) refreshGraph() }, 200)
+        }
     }
 
     private fun refreshRoots() {
@@ -385,6 +367,9 @@ internal class RevisionGraphView(private val project: Project) : Disposable {
         }
         val previous = currentRoot
         roots = discovered
+        val validRoots = discovered.toSet()
+        cache.keys.retainAll(validRoots)
+        revisionNamesByRoot.keys.retainAll(validRoots)
         updatingRoots = true
         try {
             rootBox.model = DefaultComboBoxModel(discovered.toTypedArray())
@@ -400,9 +385,22 @@ internal class RevisionGraphView(private val project: Project) : Disposable {
         } finally { updatingRoots = false }
     }
 
-    private fun refreshGraph() {
+    private fun refreshGraph(force: Boolean = false) {
+        val previous = currentRoot
         refreshRoots()
-        load(true)
+        when (repositoryRefresh.onVisible(previous, currentRoot, force)) {
+            RepositoryRefresh.Action.KEEP -> return
+            RepositoryRefresh.Action.LOAD -> load(true)
+            RepositoryRefresh.Action.WAIT -> showNoRoot(waiting = true)
+            RepositoryRefresh.Action.EMPTY -> showNoRoot(waiting = false)
+        }
+    }
+
+    private fun showNoRoot(waiting: Boolean) {
+        generation.incrementAndGet()
+        graphIndicator?.cancel()
+        setGraphLoading(false)
+        showStatus(message(if (waiting) "status.loading" else "status.no.repositories"), !waiting)
     }
 
     private fun showFilterDialog() {
@@ -429,6 +427,7 @@ internal class RevisionGraphView(private val project: Project) : Disposable {
         visibleRefKinds = selectedRefKinds
         canvas.setVisibleRefKinds(visibleRefKinds)
         if (!graphChanged) {
+            resetLocatorSearch()
             graphToolbar.updateActionsAsync()
             return
         }
@@ -474,7 +473,7 @@ internal class RevisionGraphView(private val project: Project) : Disposable {
         val normalized = query.lowercase(Locale.ROOT)
         if (normalized != locatorQuery) {
             locatorQuery = normalized
-            locatorMatches = findRevisionRefs(locatorSnapshot, query)
+            locatorMatches = findRevisionRefs(locatorSnapshot, query, visibleRefKinds)
             locatorMatchIndex = -1
         }
         if (locatorMatches.isEmpty()) {
@@ -484,11 +483,12 @@ internal class RevisionGraphView(private val project: Project) : Disposable {
         setLocatorError(false)
         locatorMatchIndex = cyclicLocatorIndex(locatorMatches.size, locatorMatchIndex, reverse)
         val result = locatorMatches[locatorMatchIndex]
-        viewportController.locateRevision(result.hash, result.revision)
+        viewportController.locateRevision(result)
         locatorField.addCurrentTextToHistory()
     }
 
     private fun resetLocatorSearch() {
+        canvas.previewMatch(null)
         locatorQuery = ""
         locatorMatches = emptyList()
         locatorMatchIndex = -1
@@ -517,6 +517,13 @@ internal class RevisionGraphView(private val project: Project) : Disposable {
         textPopupGroup(message("toolbar.fit"), message("toolbar.fit.tooltip")).apply {
             add(object : DumbAwareAction(message("toolbar.fit.graph")) {
                 override fun actionPerformed(e: AnActionEvent) = viewportController.fitToView()
+            })
+            add(object : DumbAwareAction(message("toolbar.fit.selection")) {
+                override fun actionPerformed(e: AnActionEvent) = viewportController.fitSelection()
+                override fun getActionUpdateThread() = ActionUpdateThread.EDT
+                override fun update(e: AnActionEvent) {
+                    e.presentation.isEnabled = canvas.selectedPair() != null
+                }
             })
             add(object : DumbAwareAction(message("toolbar.fit.width")) {
                 override fun actionPerformed(e: AnActionEvent) = viewportController.fitWidth()
@@ -562,13 +569,7 @@ internal class RevisionGraphView(private val project: Project) : Disposable {
     }
 
     private fun load(force: Boolean) {
-        if (currentRoot == null) refreshRoots()
-        val root = currentRoot ?: run {
-            generation.incrementAndGet()
-            graphIndicator?.cancel()
-            setGraphLoading(false)
-            return showStatus(message("status.no.selected.repository"), true)
-        }
+        val root = currentRoot ?: return showNoRoot(waiting = !repositoryRefresh.initialized)
         val id = generation.incrementAndGet()
         graphIndicator?.cancel()
         val requestedFilter = graphFilter
@@ -579,7 +580,7 @@ internal class RevisionGraphView(private val project: Project) : Disposable {
         val keepGraphVisible = publishedRoot == root && cache[root] != null
         setGraphLoading(true)
         if (keepGraphVisible) setToolbarStatus(message("status.refreshing.graph"))
-        else showStatus(message("status.loading.graph"), false)
+        else showStatus(message("status.loading"), false)
         ProgressManager.getInstance().run(object : Task.Backgroundable(project, message("task.loading.graph"), true) {
             private var result: LoadResult<RevisionGraphDocument>? = null
             override fun run(indicator: ProgressIndicator) {
@@ -642,6 +643,7 @@ internal class RevisionGraphView(private val project: Project) : Disposable {
     }
 
     private fun showStatus(text: String, canRetry: Boolean) {
+        comparison.updateSelection(null, null)
         setToolbarStatus(null)
         status.text = "<html><div style='text-align:center'>${escape(text)}</div></html>"
         retry.isVisible = canRetry
@@ -649,6 +651,7 @@ internal class RevisionGraphView(private val project: Project) : Disposable {
     }
 
     override fun dispose() {
+        comparison.invalidateQueries()
         generation.incrementAndGet()
         graphIndicator?.cancel()
         cache.clear()

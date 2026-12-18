@@ -30,10 +30,31 @@ reference category changes only the labels—the underlying commit topology rema
 
 ### Revision relationship
 
-Select two revisions to trace each side back to a common visible ancestor. The two paths use the same
-colors as their selection outlines, making the point of divergence visible without adding another
-summary panel. The selected range can still be inspected through IntelliJ's native Git Log and
-comparison workflows.
+Click a base and <kbd>Ctrl</kbd> + click a target (<kbd>Cmd</kbd> on macOS). Blue and red paths lead
+back to the **common ancestor in the graph**. **Fit → Fit Selected Paths** frames both paths and dims unrelated
+history. Change or clear the pair, or fit the whole graph, to restore normal contrast.
+
+The comparison bar shows unique commit counts on both sides and the **Git merge base**. The
+simplified graph can lead to an older ancestor. Click the graph ancestor to locate it on the canvas,
+or open a merge base in Git Log even if it is hidden. If Git reports several bases, choose one from
+the list. **View target-only commits** opens the `base..target` range. Counts include merge commits.
+
+### Check patches across branches
+
+**Compare patches** checks non-merge commits unique to each side. Search by full or partial hash,
+patch ID or subject. Double-click a row to open it in Git Log. **Matched commits** groups commits
+by patch ID and counts commits across both sides. **Base only** and **Target only** list commits whose
+patches have no match on the other side. A dashed line without an arrow
+connects a unique pair when both commits are visible. Each endpoint can use a different side of its node.
+Long links bend around obstacles and use separate lanes where space permits. Dashes stay visible when you
+zoom out. Hover over a link or either endpoint to highlight the pair. **Fit Selected Paths** includes the links. Empty commits appear under **No changes**.
+
+The analysis uses local `git patch-id --stable` on demand and includes submodule pointers and root changes.
+A refresh keeps results for the same repository, base commit and target commit. Links follow the new layout.
+Clearing or changing the comparison discards the results.
+Matches can help identify cherry-picks, but whitespace is ignored and behavior
+can differ. Conflict resolution, manual edits and squashing can prevent matches. Shallow clones
+only provide the history available locally.
 
 ![RevisionGraph dual-revision relationship paths](images/revision-graph-relationship.png)
 
@@ -95,6 +116,12 @@ IDE:
 Open RevisionGraph from the **Git** menu, the project context menu, or
 **View | Tool Windows | RevisionGraph**.
 
+If the tool window opens before IDEA has detected Git roots, the graph loads automatically when a
+repository becomes available. Changes received while the window is hidden are picked up when it reopens.
+
+- Search follows the reference filters and always includes the current branch.
+  Use <kbd>Enter</kbd> or <kbd>Shift</kbd> + <kbd>Enter</kbd> to preview
+  matches with a dashed amber outline while preserving the selection and log. <kbd>Esc</kbd> clears search.
 - Click a node to select it and show its history in the shared Git Log tab.
 - Use <kbd>Ctrl</kbd>/<kbd>Cmd</kbd> + click to select a second node and reveal their relationship
   paths.

@@ -2,29 +2,38 @@ package io.github.noodles_studio.revisiongraph.ui
 
 import io.github.noodles_studio.revisiongraph.model.GraphSnapshot
 import io.github.noodles_studio.revisiongraph.model.RefKind
+import io.github.noodles_studio.revisiongraph.model.RevisionRef
 import java.util.Locale
 
 internal data class RevisionLocatorResult(
     val displayName: String,
     val fullName: String,
     val hash: String,
-    val revision: String,
     val kind: RefKind,
     val current: Boolean,
 )
 
-internal fun findRevisionRefs(snapshot: GraphSnapshot?, rawQuery: String): List<RevisionLocatorResult> {
+internal fun GraphSnapshot.isCurrentBranch(ref: RevisionRef): Boolean =
+    ref.kind == RefKind.LOCAL_BRANCH && head.hash == ref.target && head.branch == ref.displayName
+
+internal fun GraphSnapshot.isRefVisible(ref: RevisionRef, kinds: Set<RefKind>): Boolean =
+    ref.kind in kinds || isCurrentBranch(ref)
+
+internal fun findRevisionRefs(
+    snapshot: GraphSnapshot?,
+    rawQuery: String,
+    visibleKinds: Set<RefKind> = ALL_REFERENCE_KINDS,
+): List<RevisionLocatorResult> {
     val model = snapshot ?: return emptyList()
     val query = rawQuery.trim().lowercase(Locale.ROOT)
     if (query.isEmpty()) return emptyList()
-    return model.refsByCommit.values.asSequence().flatten().map { ref ->
+    return model.refsByCommit.values.asSequence().flatten().filter { model.isRefVisible(it, visibleKinds) }.map { ref ->
         RevisionLocatorResult(
             ref.displayName,
             ref.fullName,
             ref.target,
-            compareRevisionName(ref) ?: ref.target,
             ref.kind,
-            model.head.hash == ref.target && model.head.branch == ref.displayName,
+            model.isCurrentBranch(ref),
         )
     }.filter { result ->
         result.displayName.lowercase(Locale.ROOT).contains(query) ||
