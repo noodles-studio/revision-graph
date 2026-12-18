@@ -11,6 +11,7 @@ import io.github.noodles_studio.revisiongraph.model.RefKind
 import io.github.noodles_studio.revisiongraph.model.RevisionRef
 import io.github.noodles_studio.revisiongraph.model.RevisionRelationship
 import io.github.noodles_studio.revisiongraph.model.relationship
+import java.awt.AlphaComposite
 import java.awt.BasicStroke
 import java.awt.Color
 import java.awt.Cursor
@@ -39,9 +40,25 @@ import kotlin.math.min
 internal class RevisionGraphCanvas(private val typography: GraphTypography = GraphTypography.fromIdeaDefaults()) : JComponent() {
     internal var onContextMenu: ((RevisionCompareSelection, Point) -> Unit)? = null
     internal var onRevisionSelected: ((CompareRevision) -> Unit)? = null
+    internal var onComparisonChanged: ((RevisionPair?) -> Unit)? = null
+    internal var onBoundsChanged: ((Point2D.Double) -> Unit)? = null
+    internal val graphLayout: GraphLayout? get() = layout
+    private var patchLinks = emptyList<PatchLink>()
+    internal val hasPatchLinks: Boolean get() = patchLinks.isNotEmpty()
+    internal var hoveredLink: PatchLink? = null
+        private set
+    private var routedBounds: Rectangle2D.Double? = null
+    private var preview: RevisionLocatorResult? = null
+    internal var dimUnrelated = false
+        set(value) {
+            field = value
+            repaint()
+        }
+
     private var snapshot: GraphSnapshot? = null
     private var layout: GraphLayout? = null
     private var scale = 1.0
+    private var linkStrokes = PatchLinkStrokes(scale)
     private var contentAlignment = GraphContentAlignment()
     private var selection = RevisionSelection.EMPTY
     private var relationshipCache: RelationshipCache? = null
@@ -64,6 +81,7 @@ internal class RevisionGraphCanvas(private val typography: GraphTypography = Gra
         ToolTipManager.sharedInstance().registerComponent(this)
         val mouse = object : MouseAdapter() {
             override fun mousePressed(e: MouseEvent) {
+                setHoveredLink(null)
                 popupHandledOnPress = isContextTrigger(e)
                 if (popupHandledOnPress) {
                     showContextMenu(e)
@@ -93,18 +111,29 @@ internal class RevisionGraphCanvas(private val typography: GraphTypography = Gra
                 cursor = Cursor.getDefaultCursor()
                 if (!dragged && pressedButton == MouseEvent.BUTTON1) {
                     val target = hitTarget(e.point)
-                    updateSelection(selection.click(target?.hash, e.isControlDown || e.isMetaDown), target)
+                    val additive = e.isControlDown || e.isMetaDown
+                    val next = if (!additive && target != null && target.hash == preview?.hash) {
+                        RevisionSelection(target.hash, activeHash = target.hash)
+                    } else {
+                        selection.click(target?.hash, additive)
+                    }
+                    updateSelection(next, target)
                     target?.let(::notifyRevisionSelected)
                 }
                 pressedButton = MouseEvent.NOBUTTON
                 popupHandledOnPress = false
             }
             override fun mouseMoved(e: MouseEvent) {
-                cursor = if (hitTarget(e.point) != null) {
+                val target = hitTarget(e.point)
+                setHoveredLink(linkAt(e.point, target?.hash))
+                cursor = if (target != null) {
                     Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
                 } else {
                     Cursor.getDefaultCursor()
                 }
+            }
+            override fun mouseExited(e: MouseEvent) {
+                setHoveredLink(null)
             }
         }
         addMouseListener(mouse)
@@ -112,16 +141,25 @@ internal class RevisionGraphCanvas(private val typography: GraphTypography = Gra
     }
 
     internal fun showGraph(snapshot: GraphSnapshot, layout: GraphLayout, focusHash: String? = null): String? {
-        val firstGraph = this.layout == null
+        val previous = this.layout
+        preview = null
+        // Ref updates can change labels without moving any obstacles or parent edges.
+        if (hasPatchLinks && (previous?.nodes != layout.nodes || previous.edges != layout.edges || previous.bounds != layout.bounds)) {
+            patchLinks = emptyList()
+            routedBounds = null
+        }
+        hoveredLink = null
         this.snapshot = snapshot
         this.layout = layout
         relationshipCache = null
         selection = selection.retain(layout.byHash.keys)
         retainCompareRevisions()
+        if (selection.targetHash == null) dimUnrelated = false
+        onComparisonChanged?.invoke(selectedPair())
         revalidate()
         repaint()
         return focusHash?.takeIf(layout.byHash::containsKey)
-            ?: snapshot.head.hash?.takeIf { firstGraph && it in layout.byHash }
+            ?: snapshot.head.hash?.takeIf { previous == null && it in layout.byHash }
     }
 
     fun clearSelection() = updateSelection(RevisionSelection.EMPTY)
@@ -131,20 +169,76 @@ internal class RevisionGraphCanvas(private val typography: GraphTypography = Gra
         repaint()
     }
 
-    internal fun selectAndLocateRevision(hash: String, revision: String): Boolean {
-        val graph = layout ?: return false
-        if (hash !in graph.byHash) return false
-        updateSelection(
-            RevisionSelection(hash, activeHash = hash),
-            HitTarget(hash, revision),
-        )
-        return true
+    internal fun showPatchMatches(links: List<PatchLink>) {
+        if (links.isEmpty() && patchLinks.isEmpty()) return
+        val graph = layout ?: return
+        val previous = graphBounds
+        val anchor = worldToContent(Point2D.Double())
+        patchLinks = links
+        hoveredLink = null
+        routedBounds = if (links.isEmpty()) null else Rectangle2D.Double().apply {
+            setRect(graph.bounds)
+            for (link in links) add(link.bounds)
+        }
+        if (previous != graphBounds && anchor != null) {
+            revalidate()
+            onBoundsChanged?.invoke(anchor)
+        }
+        repaint()
+    }
+
+    private fun linkAt(point: Point, hash: String?): PatchLink? {
+        if (patchLinks.isEmpty()) return null
+        if (hash != null) return patchLinks.firstOrNull { it.connects(hash) }
+        val world = contentToWorld(point) ?: return null
+        val radius = max(4.0 / scale, 3.0)
+        val vicinity = Rectangle2D.Double(world.x - radius, world.y - radius, radius * 2, radius * 2)
+        return patchLinks.asSequence()
+            .filter { it.intersects(vicinity) }
+            .minByOrNull { it.distance(world) }?.takeIf { it.distance(world) <= radius }
+    }
+
+    internal fun setHoveredLink(link: PatchLink?) {
+        if (link === hoveredLink) return
+        hoveredLink = link
+        repaint()
+    }
+
+    internal fun previewMatch(match: RevisionLocatorResult?) {
+        preview = match
+        repaint()
+    }
+
+    internal fun selectedPair(): RevisionPair? {
+        val base = compareRevisionsByHash[selection.baseHash] ?: return null
+        val target = compareRevisionsByHash[selection.targetHash] ?: return null
+        return RevisionPair(base, target, relationship()?.visibleAncestor)
+    }
+
+    internal fun selectedPathBounds(): Rectangle2D.Double? {
+        val graph = layout ?: return null
+        val path = relationship() ?: return null
+        val start = graph.byHash[selection.baseHash] ?: return null
+        val end = graph.byHash[selection.targetHash] ?: return null
+        val bounds = Rectangle2D.Double().apply { setRect(start.bounds) }
+        bounds.add(end.bounds)
+        path.pathHashes.forEach { hash -> graph.byHash[hash]?.let { bounds.add(it.bounds) } }
+        graph.edges.forEach { edge ->
+            val key = EdgeKey(edge.child, edge.parent)
+            if (key in path.basePath || key in path.targetPath) edge.points.forEach(bounds::add)
+        }
+        patchLinks.forEach {
+            bounds.add(it.bounds)
+            bounds.add(graph.byHash.getValue(it.route.from).bounds)
+            bounds.add(graph.byHash.getValue(it.route.to).bounds)
+        }
+        return bounds
     }
 
     fun containsRevision(hash: String?): Boolean = hash != null && layout?.byHash?.containsKey(hash) == true
 
     internal val graphScale: Double get() = scale
-    internal val graphBounds: Rectangle2D.Double? get() = layout?.bounds
+    internal val graphBounds: Rectangle2D.Double? get() = routedBounds ?: layout?.bounds
 
     internal fun setGraphScale(
         requested: Double,
@@ -153,7 +247,9 @@ internal class RevisionGraphCanvas(private val typography: GraphTypography = Gra
         val next = requested.coerceIn(MIN_GRAPH_SCALE, MAX_GRAPH_SCALE)
         val scaleChanged = next != scale
         if (!scaleChanged && alignment == contentAlignment) return false
+        hoveredLink = null
         scale = next
+        if (scaleChanged) linkStrokes = PatchLinkStrokes(scale)
         contentAlignment = alignment
         revalidate()
         repaint()
@@ -161,14 +257,14 @@ internal class RevisionGraphCanvas(private val typography: GraphTypography = Gra
     }
 
     internal fun graphGeometry(extent: Dimension): GraphViewportGeometry? =
-        layout?.bounds?.let { GraphViewportGeometry(it, scale, extent, contentAlignment) }
+        graphBounds?.let { GraphViewportGeometry(it, scale, extent, contentAlignment) }
 
     internal fun worldToContent(point: Point2D): Point2D.Double? = graphGeometry(size)?.worldToContent(point)
     internal fun contentToWorld(point: Point2D): Point2D.Double? = graphGeometry(size)?.contentToWorld(point)
     internal fun nodeBounds(hash: String): Rectangle2D.Double? = layout?.byHash?.get(hash)?.bounds
 
     override fun getPreferredSize(): Dimension {
-        val bounds = layout?.bounds ?: return super.getPreferredSize()
+        val bounds = graphBounds ?: return super.getPreferredSize()
         return Dimension(
             ceil(bounds.width.coerceAtLeast(1.0) * scale + GRAPH_HORIZONTAL_PADDING * 2).toInt(),
             ceil(bounds.height.coerceAtLeast(1.0) * scale + GRAPH_VERTICAL_PADDING * 2).toInt(),
@@ -177,24 +273,70 @@ internal class RevisionGraphCanvas(private val typography: GraphTypography = Gra
 
     override fun paintComponent(g: Graphics) {
         super.paintComponent(g)
+        g.color = background
+        g.fillRect(0, 0, width, height)
         val graph = layout ?: return
         val model = snapshot ?: return
-        val geometry = GraphViewportGeometry(graph.bounds, scale, size, contentAlignment)
+        val geometry = graphGeometry(size) ?: return
         val g2 = (g.create() as Graphics2D).apply {
             setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
             setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_LCD_HRGB)
             translate(geometry.contentOrigin.x, geometry.contentOrigin.y)
             scale(scale, scale)
-            translate(-graph.bounds.minX, -graph.bounds.minY)
+            translate(-geometry.graphBounds.minX, -geometry.graphBounds.minY)
         }
         val visible = contentToWorld(g.clipBounds ?: Rectangle(0, 0, width, height), geometry)
+        drawPatchLinks(g2, visible)
         drawEdges(g2, graph, visible)
-        graph.index.query(expand(visible, 8.0, 8.0)).forEach { drawNode(g2, model, it) }
+        val path = if (dimUnrelated) relationship()?.pathHashes else null
+        val normal = g2.composite
+        graph.index.query(expand(visible, 8.0, 8.0)).forEach { node ->
+            val hash = node.hash
+            val highlighted = hoveredLink?.connects(hash) == true
+            val dim = !highlighted && path != null && hash !in path && hash != selection.baseHash && hash != selection.targetHash && hash != preview?.hash
+            if (dim) {
+                g2.color = background
+                g2.fill(node.bounds)
+                g2.composite = muted
+            }
+            drawNode(g2, model, node)
+            if (highlighted) {
+                val b = expand(node.bounds, 4.0, 4.0)
+                g2.color = RevisionGraphColors.equivalent
+                g2.stroke = linkStrokes.endpoint
+                g2.drawRoundRect(b.x.toInt(), b.y.toInt(), b.width.toInt(), b.height.toInt(), 14, 14)
+            }
+            if (dim) g2.composite = normal
+        }
         g2.dispose()
+    }
+
+    private fun drawPatchLinks(g: Graphics2D, visible: Rectangle2D) {
+        if (patchLinks.isEmpty()) return
+        val normal = g.composite
+        val active = hoveredLink
+        val inset = linkStrokes.halo.lineWidth / 2.0 + 1.0
+        val clip = expand(visible, inset, inset)
+        fun draw(link: PatchLink) {
+            if (!link.intersects(clip)) return
+            // A narrow knockout separates the two dashed paths at a crossing.
+            g.composite = normal
+            g.color = background
+            g.stroke = linkStrokes.halo
+            g.draw(link.path)
+            if (active != null && active !== link) g.composite = muted
+            g.color = RevisionGraphColors.equivalent
+            g.stroke = if (active === link) linkStrokes.active else linkStrokes.normal
+            g.draw(link.path)
+        }
+        for (link in patchLinks) if (link !== active) draw(link)
+        active?.let(::draw)
+        g.composite = normal
     }
 
     private fun drawEdges(g: Graphics2D, graph: GraphLayout, visible: Rectangle2D) {
         val relationship = relationship()
+        val normal = g.composite
         graph.edges.forEach { edge ->
             val child = graph.byHash[edge.child] ?: return@forEach
             val parent = graph.byHash[edge.parent] ?: return@forEach
@@ -206,12 +348,14 @@ internal class RevisionGraphCanvas(private val typography: GraphTypography = Gra
                 in relationship?.targetPath.orEmpty() -> GraphPathStyle.TARGET
                 else -> GraphPathStyle.PARENT
             }
+            g.composite = if (dimUnrelated && style == GraphPathStyle.PARENT) muted else normal
             g.color = style.color
             g.stroke = style.stroke()
             val path = straightPolylinePath(edge.points)
             g.draw(path)
             drawArrow(g, edge.points)
         }
+        g.composite = normal
     }
 
     private fun straightPolylinePath(points: List<Point2D.Double>): Path2D.Double {
@@ -320,6 +464,14 @@ internal class RevisionGraphCanvas(private val typography: GraphTypography = Gra
             }
         }
         marker?.let { drawSelectionMarker(g, b, it) }
+        preview?.takeIf { it.hash == node.hash }?.let { match ->
+            val index = refs.indexOfFirst { it.ref?.fullName == match.fullName }
+            val h = if (index < 0) b.height else b.height / refs.size
+            val top = b.y + index.coerceAtLeast(0) * h
+            g.color = JBColor(Color(0x9C5800), Color(0xFFBF5A))
+            g.stroke = BasicStroke(2f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND, 1f, floatArrayOf(4f, 4f), 0f)
+            g.drawRoundRect(b.x.toInt() - 3, top.toInt() - 3, b.width.toInt() + 6, h.toInt() + 6, 12, 12)
+        }
     }
 
     private fun setReferenceRowShape(
@@ -414,10 +566,8 @@ internal class RevisionGraphCanvas(private val typography: GraphTypography = Gra
 
     private fun visualRefs(model: GraphSnapshot, hash: String): List<VisualRef> = buildList {
         if (model.head.hash == hash && model.head.detached) add(VisualRef(message("node.head.detached"), null, RefKind.OTHER, true))
-        model.refsByCommit[hash].orEmpty().filter { ref ->
-            ref.kind in visibleRefKinds || model.head.hash == hash && model.head.branch == ref.displayName
-        }.forEach { ref ->
-            val head = model.head.hash == hash && model.head.branch == ref.displayName
+        model.refsByCommit[hash].orEmpty().filter { model.isRefVisible(it, visibleRefKinds) }.forEach { ref ->
+            val head = model.isCurrentBranch(ref)
             add(VisualRef(if (head) "HEAD · ${ref.graphLabel}" else ref.graphLabel, compareRevisionName(ref), ref.kind, head, ref))
         }
     }
@@ -465,15 +615,21 @@ internal class RevisionGraphCanvas(private val typography: GraphTypography = Gra
     }
 
     private fun updateSelection(value: RevisionSelection, clicked: HitTarget? = null) {
-        val changed = selection != value
+        val previous = selectedPair()
+        val changed = selection != value || preview != null
+        preview = null
         if (selection.baseHash != value.baseHash || selection.targetHash != value.targetHash) {
             relationshipCache = null
+            dimUnrelated = false
+            showPatchMatches(emptyList())
         }
         selection = value
         if (clicked != null && (clicked.hash == value.baseHash || clicked.hash == value.targetHash)) {
             compareRevisionsByHash[clicked.hash] = CompareRevision(clicked.hash, clicked.revision)
         }
         retainCompareRevisions()
+        val pair = selectedPair()
+        if (pair != previous) onComparisonChanged?.invoke(pair)
         if (changed || clicked != null) repaint()
     }
 
@@ -552,6 +708,7 @@ internal fun focusScreenY(canvasHeight: Int, contentAbove: Double = 0.0): Double
     return max(preferred, min(TOP_CONTENT_PADDING + contentAbove.coerceAtLeast(0.0), maximum))
 }
 
+private val muted = AlphaComposite.SrcOver.derive(.35f)
 private const val MINIMUM_FOCUS_Y = 96.0
 private const val FOCUS_HEIGHT_RATIO = .12
 private const val MAXIMUM_FOCUS_HEIGHT_RATIO = .35

@@ -73,6 +73,16 @@ internal class RevisionGraphViewportController(
     init {
         ClientProperty.put(canvas, Magnificator.CLIENT_PROPERTY_KEY, Magnificator(::magnify))
         installPanHandler()
+        scrollPane.viewport.addChangeListener { canvas.setHoveredLink(null) }
+        canvas.onBoundsChanged = { previousOrigin ->
+            // Extra outside lanes can extend the scrollable area. Keep the tree anchored.
+            val position = scrollPane.viewport.viewPosition
+            validateLayout()
+            canvas.worldToContent(Point2D.Double())?.let { origin ->
+                position.translate((origin.x - previousOrigin.x).roundToInt(), (origin.y - previousOrigin.y).roundToInt())
+                setViewPosition(position)
+            }
+        }
     }
 
     internal fun showGraph(snapshot: GraphSnapshot, layout: GraphLayout, focusHash: String? = null) {
@@ -81,10 +91,21 @@ internal class RevisionGraphViewportController(
         if (requestedFocus != null) focusWhenReady(requestedFocus)
     }
 
-    internal fun locateRevision(hash: String, revision: String): Boolean {
-        if (!canvas.selectAndLocateRevision(hash, revision)) return false
-        focusRevision(hash)
-        return true
+    internal fun locateRevision(match: RevisionLocatorResult) {
+        if (focusRevision(match.hash)) canvas.previewMatch(match)
+    }
+
+    internal fun fitSelection() {
+        val bounds = canvas.selectedPathBounds() ?: return
+        if (!viewportReady()) return
+        val viewport = scrollPane.viewport
+        val changed = canvas.setGraphScale(fitScale(bounds, viewport.extentSize, FitMode.ALL))
+        canvas.dimUnrelated = true
+        validateLayout()
+        val extent = viewport.extentSize
+        val center = canvas.graphGeometry(extent)?.worldToContent(Point2D.Double(bounds.centerX, bounds.centerY)) ?: return
+        setViewPosition(Point((center.x - extent.width / 2.0).roundToInt(), (center.y - extent.height / 2.0).roundToInt()))
+        if (changed) notifyZoomChanged()
     }
 
     internal fun containsRevision(hash: String?): Boolean = canvas.containsRevision(hash)
@@ -146,6 +167,7 @@ internal class RevisionGraphViewportController(
     }
 
     internal fun beginPan(point: Point) {
+        canvas.setHoveredLink(null)
         panStart = Point(point)
         panStartPosition = scrollPane.viewport.viewPosition
     }
@@ -235,6 +257,7 @@ internal class RevisionGraphViewportController(
     }
 
     private fun fit(mode: FitMode) {
+        canvas.dimUnrelated = false
         val bounds = canvas.graphBounds ?: return
         val extent = scrollPane.viewport.extentSize
         if (extent.width <= 0 || extent.height <= 0) {

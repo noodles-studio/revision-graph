@@ -3,11 +3,19 @@ package io.github.noodles_studio.revisiongraph.model
 data class RevisionRelationship(
     val basePath: Set<EdgeKey>,
     val targetPath: Set<EdgeKey>,
-)
+    val visibleAncestor: String?,
+) {
+    val pathHashes = buildSet {
+        for (edge in basePath + targetPath) {
+            add(edge.child)
+            add(edge.parent)
+        }
+    }
+}
 
 fun GraphSnapshot.relationship(base: String, target: String): RevisionRelationship? {
     if (base !in commitsByHash || target !in commitsByHash) return null
-    if (base == target) return RevisionRelationship(emptySet(), emptySet())
+    if (base == target) return RevisionRelationship(emptySet(), emptySet(), base)
 
     val baseDistances = ancestorDistances(base)
     val targetDistances = ancestorDistances(target)
@@ -22,6 +30,7 @@ fun GraphSnapshot.relationship(base: String, target: String): RevisionRelationsh
     return RevisionRelationship(
         basePath = shortestPathToAncestor(base, commonAncestor),
         targetPath = shortestPathToAncestor(target, commonAncestor),
+        visibleAncestor = commonAncestor,
     )
 }
 

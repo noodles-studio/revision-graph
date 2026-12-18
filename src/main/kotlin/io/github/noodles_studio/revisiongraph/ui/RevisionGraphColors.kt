@@ -7,6 +7,8 @@ import java.awt.Color
 
 /** Shared graph palette used by both the canvas and its legend. */
 internal object RevisionGraphColors {
+    val equivalent = JBColor(Color(0x007F80), Color(0x48D1C5))
+    val equivalentStroke = PatchLinkStrokes(1.0).normal
     val parentPath = JBColor(Color(0x626A73), Color(0xA4ABB4))
     val baseSelection = JBColor(Color(0x1E6FB8), Color(0x65B3F3))
     val targetSelection = JBColor(Color(0x8A2638), Color(0xE06C75))

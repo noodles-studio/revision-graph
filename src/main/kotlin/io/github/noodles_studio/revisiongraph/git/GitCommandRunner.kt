@@ -25,46 +25,56 @@ internal class ProcessGitCommandRunner(
         arguments: List<String>,
         cancelled: () -> Boolean,
         readOutput: (InputStream) -> T,
-    ): T {
-        if (cancelled()) throw InterruptedException("Git command cancelled")
+    ): T = runPipeline(root, listOf(arguments), cancelled, readOutput)
 
-        val process = try {
-            ProcessBuilder(listOf(executable()) + arguments)
-                .directory(root.toFile())
-                .apply { environment()["LC_ALL"] = "C" }
-                .start()
+    /** Pipe patch data directly between Git processes. Only the final output enters the JVM. */
+    fun <T> runPipeline(
+        root: Path,
+        commands: List<List<String>>,
+        cancelled: () -> Boolean,
+        readOutput: (InputStream) -> T,
+    ): T {
+        require(commands.isNotEmpty())
+        if (cancelled()) throw InterruptedException("Git command cancelled")
+        val processes = try {
+            val git = executable()
+            ProcessBuilder.startPipeline(commands.map { arguments ->
+                ProcessBuilder(listOf(git) + arguments)
+                    .directory(root.toFile())
+                    .apply { environment()["LC_ALL"] = "C" }
+            })
         } catch (exception: Exception) {
             throw GitCommandException("Unable to start the configured Git executable", exception)
         }
-        val ioPool = Executors.newFixedThreadPool(2) { task ->
+        val ioPool = Executors.newFixedThreadPool(processes.size + 1) { task ->
             Thread(task, "RevisionGraph Git I/O").apply { isDaemon = true }
         }
-        val output = ioPool.submit<T> { process.inputStream.use(readOutput) }
-        val error = ioPool.submit<String> {
-            process.errorStream.use { stream -> stream.readLimitedText(MAX_ERROR_BYTES) }
+        val output = ioPool.submit<T> { processes.last().inputStream.use(readOutput) }
+        val errors = processes.map { process ->
+            ioPool.submit<String> { process.errorStream.use { it.readLimitedText(MAX_ERROR_BYTES) } }
         }
 
         try {
-            while (!process.waitFor(POLL_INTERVAL_MILLIS, TimeUnit.MILLISECONDS)) {
-                output.rethrowFailureIfCompleted()
-                error.rethrowFailureIfCompleted()
+            while (true) {
                 if (cancelled()) throw InterruptedException("Git command cancelled")
+                output.rethrowFailureIfCompleted()
+                errors.forEach { it.rethrowFailureIfCompleted() }
+                val running = processes.firstOrNull { it.isAlive } ?: break
+                running.waitFor(POLL_INTERVAL_MILLIS, TimeUnit.MILLISECONDS)
             }
-            if (cancelled()) throw InterruptedException("Git command cancelled")
-
-            val errorText = error.awaitResult()
-            val exitCode = process.exitValue()
-            if (exitCode != 0) {
-                val command = arguments.firstOrNull().orEmpty()
-                throw GitCommandException("git $command exited $exitCode: ${errorText.trim()}")
+            processes.forEachIndexed { index, process ->
+                val errorText = errors[index].awaitResult()
+                val exitCode = process.exitValue()
+                if (exitCode != 0) {
+                    val command = commands[index].firstOrNull().orEmpty()
+                    throw GitCommandException("git $command exited $exitCode: ${errorText.trim()}", exitCode = exitCode)
+                }
             }
             return output.awaitResult()
         } finally {
-            runCatching { process.outputStream.close() }
-            if (process.isAlive) {
-                process.destroyForcibly()
-                runCatching { process.waitFor(1, TimeUnit.SECONDS) }
-            }
+            runCatching { processes.first().outputStream.close() }
+            processes.filter { it.isAlive }.forEach { it.destroyForcibly() }
+            processes.forEach { runCatching { it.waitFor(1, TimeUnit.SECONDS) } }
             ioPool.shutdownNow()
         }
     }
@@ -92,7 +102,7 @@ internal class ProcessGitCommandRunner(
     }
 }
 
-internal class GitCommandException(message: String, cause: Throwable? = null) : RuntimeException(message, cause)
+internal class GitCommandException(message: String, cause: Throwable? = null, val exitCode: Int? = null) : RuntimeException(message, cause)
 
 internal class GitOutputLimitException(message: String) : RuntimeException(message)
 

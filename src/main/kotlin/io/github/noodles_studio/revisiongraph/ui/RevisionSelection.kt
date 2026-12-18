@@ -85,3 +85,5 @@ private fun refPriority(snapshot: GraphSnapshot, ref: RevisionRef): Int = when {
     ref.kind == RefKind.TAG || ref.kind == RefKind.ANNOTATED_TAG -> 3
     else -> 4
 }
+
+internal data class RevisionPair(val base: CompareRevision, val target: CompareRevision, val visibleAncestor: String?)
