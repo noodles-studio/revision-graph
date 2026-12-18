@@ -6,7 +6,7 @@ plugins {
 }
 
 group = "io.github.noodles_studio"
-version = "2.3.0"
+version = "2.4.0"
 
 kotlin { jvmToolchain(21) }
 
